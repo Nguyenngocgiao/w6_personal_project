@@ -46,7 +46,39 @@ from commands._common import parse_kv
 
 def _find_targets(tag_key, tag_val):
     """Return {"ec2": [...], "volume": [...]} matching tag in non-terminal state."""
-    raise NotImplementedError("TODO: implement _find_targets — see test_clean.py")
+    ec2 = boto3.client("ec2")
+    
+    # EC2 instances
+    instances = []
+    paginator = ec2.get_paginator("describe_instances")
+    for page in paginator.paginate():
+        for res in page.get("Reservations", []):
+            for inst in res.get("Instances", []):
+                state = inst["State"]["Name"]
+                if state in ["shutting-down", "terminated"]:
+                    continue
+                
+                tags = inst.get("Tags", [])
+                for t in tags:
+                    if t["Key"] == tag_key and t["Value"] == tag_val:
+                        instances.append(inst["InstanceId"])
+                        break
+
+    # Volumes
+    volumes = []
+    paginator = ec2.get_paginator("describe_volumes")
+    for page in paginator.paginate():
+        for vol in page.get("Volumes", []):
+            if vol["State"] == "in-use":
+                continue
+                
+            tags = vol.get("Tags", [])
+            for t in tags:
+                if t["Key"] == tag_key and t["Value"] == tag_val:
+                    volumes.append(vol["VolumeId"])
+                    break
+                    
+    return {"ec2": instances, "volume": volumes}
 
 
 def run(args):
@@ -56,4 +88,29 @@ def run(args):
         args.tag    — "key=value" string (REQUIRED)
         args.apply  — bool, must be True to actually delete (default False = dry-run)
     """
-    raise NotImplementedError("TODO: implement run() — see module docstring")
+    k, v = parse_kv(args.tag)
+    targets = _find_targets(k, v)
+    
+    ec2_list = targets["ec2"]
+    vol_list = targets["volume"]
+    total = len(ec2_list) + len(vol_list)
+    
+    if total == 0:
+        print("Nothing to clean.")
+        return
+        
+    print(f"Found {len(ec2_list)} EC2 instances and {len(vol_list)} volumes matching {args.tag}.")
+    
+    if not args.apply:
+        print("(dry-run — pass --apply to actually terminate)")
+        return
+        
+    ec2 = boto3.client("ec2")
+    if ec2_list:
+        ec2.terminate_instances(InstanceIds=ec2_list)
+        print(f"Terminated {len(ec2_list)} EC2 instances.")
+    
+    for vol in vol_list:
+        ec2.delete_volume(VolumeId=vol)
+    if vol_list:
+        print(f"Deleted {len(vol_list)} volumes.")
